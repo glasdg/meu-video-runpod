@@ -49,6 +49,67 @@ def run_cmd(cmd, desc="cmd"):
     return proc
 
 
+def file_has_audio_stream(file_path: str) -> bool:
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-select_streams", "a",
+                "-show_entries", "stream=codec_type",
+                "-of", "csv=p=0",
+                file_path,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode == 0:
+            return bool((proc.stdout or "").strip())
+    except Exception as e:
+        print(f"[RunPod Warning] Falha ao inspecionar áudio de {file_path}: {e}")
+    return True
+
+
+def seg_has_valid_video_stream(file_path: str) -> bool:
+    if not file_path or not os.path.exists(file_path) or os.path.getsize(file_path) < 512:
+        return False
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=codec_name",
+                "-of", "csv=p=0",
+                file_path,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+        )
+        return proc.returncode == 0 and bool((proc.stdout or "").strip())
+    except Exception:
+        return os.path.exists(file_path) and os.path.getsize(file_path) > 512
+
+
+def render_black_fallback_segment(
+    seg_out: str,
+    width: int,
+    height: int,
+    fps: int,
+    dur: float,
+    v_enc_args: list[str],
+    clip_idx: int,
+) -> None:
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-f", "lavfi", "-i", f"color=c=black:s={width}x{height}:r={fps}:d={dur:.3f}",
+        *v_enc_args, "-an", seg_out,
+    ]
+    run_cmd(cmd, f"Fallback segmento neutro {clip_idx + 1}")
+
+
 def has_nvenc() -> bool:
     try:
         out = subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"], text=True, stderr=subprocess.STDOUT)
@@ -652,7 +713,6 @@ def render_clip_with_opencv(
                     os.remove(tp)
             except Exception:
                 pass
-        return
 
 
 
@@ -750,6 +810,189 @@ def compute_character_anim(animation: str, t: float, width: int, height: int):
             dx, dy = 2.0 * px_scale, -4.0 * px_scale
 
     return dx, dy, d_scale, d_rot, d_opacity
+
+
+def _compute_entry_exit_cv2(
+    entry_eff: str,
+    exit_eff: str,
+    trans_dur: float,
+    elapsed: float,
+    total_dur: float,
+    width: int,
+    height: int,
+):
+    """Espelha getPersonaEntryExitTransform de utils/personaEffects.ts."""
+    opacity = 1.0
+    dx = 0.0
+    dy = 0.0
+    scale = 1.0
+
+    safe_dur = max(0.05, float(total_dur))
+    eff_dur = min(max(0.15, float(trans_dur or 0.45)), safe_dur * 0.45)
+
+    def ease_out_cubic(p: float) -> float:
+        c = max(0.0, min(1.0, p))
+        return 1.0 - (1.0 - c) ** 3
+
+    def ease_in_cubic(p: float) -> float:
+        c = max(0.0, min(1.0, p))
+        return c * c * c
+
+    def ease_out_back(p: float) -> float:
+        c = max(0.0, min(1.0, p))
+        c1 = 1.70158
+        c3 = c1 + 1.0
+        return 1.0 + c3 * ((c - 1.0) ** 3) + c1 * ((c - 1.0) ** 2)
+
+    en = str(entry_eff or "none").lower()
+    if en != "none" and elapsed < eff_dur:
+        p = max(0.0, min(1.0, elapsed / eff_dur))
+        e = ease_out_cubic(p)
+        if en == "fade":
+            opacity *= e
+        elif en == "slide_up":
+            dy += (1.0 - e) * height * 0.55
+            opacity *= min(1.0, p * 1.4)
+        elif en == "slide_left":
+            dx -= (1.0 - e) * width * 0.48
+            opacity *= min(1.0, p * 1.4)
+        elif en == "slide_right":
+            dx += (1.0 - e) * width * 0.48
+            opacity *= min(1.0, p * 1.4)
+        elif en == "pop":
+            scale *= max(0.05, ease_out_back(p))
+            opacity *= min(1.0, p * 2.2)
+        elif en == "zoom":
+            scale *= 0.45 + 0.55 * e
+            opacity *= e
+
+    ex = str(exit_eff or "none").lower()
+    remaining = safe_dur - elapsed
+    if ex != "none" and remaining < eff_dur and elapsed >= eff_dur * 0.5:
+        p = max(0.0, min(1.0, 1.0 - remaining / eff_dur))
+        e = ease_in_cubic(p)
+        if ex == "fade":
+            opacity *= max(0.0, 1.0 - e)
+        elif ex == "slide_down":
+            dy += e * height * 0.55
+            opacity *= max(0.0, 1.0 - e * 0.85)
+        elif ex == "slide_left":
+            dx -= e * width * 0.48
+            opacity *= max(0.0, 1.0 - e * 0.85)
+        elif ex == "slide_right":
+            dx += e * width * 0.48
+            opacity *= max(0.0, 1.0 - e * 0.85)
+        elif ex == "pop":
+            scale *= max(0.05, 1.0 - 0.92 * e)
+            opacity *= max(0.0, 1.0 - e)
+        elif ex == "zoom":
+            scale *= max(0.1, 1.0 - 0.55 * e)
+            opacity *= max(0.0, 1.0 - e)
+
+    return dx, dy, scale, opacity
+
+
+def _apply_persona_border_cv2(
+    c_img_bgra: np.ndarray,
+    effect: str,
+    hex_color: str,
+    border_width: float,
+    intensity: float,
+) -> np.ndarray:
+    """Aplica os 7 efeitos de borda ao redor do recorte transparente da persona."""
+    ef = str(effect or "none").lower()
+    if ef == "none" or c_img_bgra is None or c_img_bgra.ndim != 3 or c_img_bgra.shape[2] < 4:
+        return c_img_bgra
+
+    bw = max(1, min(24, int(round(float(border_width or 4)))))
+    inten = max(0.2, min(1.0, float(intensity or 85) / 100.0))
+    bgr = _hex_to_bgr(hex_color or "#6366f1", (241, 102, 99))
+
+    pad = max(16, bw * 4 + 14)
+    padded = cv2.copyMakeBorder(
+        c_img_bgra, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(0, 0, 0, 0)
+    )
+    alpha = padded[:, :, 3].astype(np.float32) / 255.0
+    h, w = alpha.shape
+
+    layer_bgr = np.zeros((h, w, 3), dtype=np.float32)
+    layer_a = np.zeros((h, w), dtype=np.float32)
+
+    if ef in ("solid_sticker", "double_outline"):
+        k_outer = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bw * 2 + 1, bw * 2 + 1))
+        dil_outer = cv2.dilate(alpha, k_outer)
+        if ef == "double_outline":
+            inner_bw = max(1, bw // 2)
+            k_in = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (inner_bw * 2 + 1, inner_bw * 2 + 1))
+            dil_inner = cv2.dilate(alpha, k_in)
+            ring_outer = np.clip(dil_outer - dil_inner, 0.0, 1.0)
+            ring_inner = np.clip(dil_inner - alpha, 0.0, 1.0)
+            layer_bgr[:] = (
+                ring_outer[:, :, None] * np.array(bgr, dtype=np.float32)
+                + ring_inner[:, :, None] * np.array([255.0, 255.0, 255.0], dtype=np.float32)
+            )
+            layer_a = np.clip((ring_outer * inten + ring_inner * 0.95), 0.0, 1.0)
+        else:
+            ring = np.clip(dil_outer - alpha, 0.0, 1.0)
+            layer_bgr[:] = np.array(bgr, dtype=np.float32)
+            layer_a = np.clip(ring * inten, 0.0, 1.0)
+
+    elif ef == "neon_glow":
+        k_edge = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bw + 1, bw + 1))
+        edge_dil = cv2.dilate(alpha, k_edge)
+        glow_outer = cv2.GaussianBlur(edge_dil, (0, 0), sigmaX=max(4.0, bw * 2.5))
+        glow_inner = cv2.GaussianBlur(edge_dil, (0, 0), sigmaX=max(2.0, bw * 1.1))
+        comb = np.clip(np.maximum(glow_outer * 1.3, glow_inner * 1.6) * inten, 0.0, 1.0)
+        layer_bgr[:] = np.array(bgr, dtype=np.float32)
+        layer_a = comb
+
+    elif ef == "pulse_aura":
+        k_edge = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bw * 2 + 1, bw * 2 + 1))
+        edge_dil = cv2.dilate(alpha, k_edge)
+        halo = cv2.GaussianBlur(edge_dil, (0, 0), sigmaX=max(6.0, bw * 3.0))
+        layer_bgr[:] = np.array(bgr, dtype=np.float32)
+        layer_a = np.clip(halo * 1.35 * inten, 0.0, 1.0)
+
+    elif ef == "golden_rim":
+        k_edge = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bw * 2 + 1, bw * 2 + 1))
+        dil = cv2.dilate(alpha, k_edge)
+        halo = cv2.GaussianBlur(dil, (0, 0), sigmaX=max(4.0, bw * 1.8))
+        gold_bgr = np.array([36.0, 191.0, 251.0], dtype=np.float32)  # #fbbf24 in BGR
+        layer_bgr[:] = gold_bgr
+        layer_a = np.clip(np.maximum(dil - alpha, halo * 0.9) * inten, 0.0, 1.0)
+
+    elif ef == "shadow_drop":
+        ox = max(4, bw * 2)
+        oy = max(5, bw * 2 + 2)
+        m_shift = np.float32([[1, 0, ox], [0, 1, oy]])
+        shifted = cv2.warpAffine(alpha, m_shift, (w, h), borderValue=0.0)
+        blurred = cv2.GaussianBlur(shifted, (0, 0), sigmaX=max(4.0, bw * 2.0))
+        layer_bgr[:] = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+        layer_a = np.clip(blurred * min(0.95, 0.65 * inten + 0.25), 0.0, 1.0)
+
+    elif ef == "chromatic_edge":
+        off = max(3, bw + 2)
+        m_l = np.float32([[1, 0, -off], [0, 1, 0]])
+        m_r = np.float32([[1, 0, off], [0, 1, 0]])
+        a_l = cv2.GaussianBlur(cv2.warpAffine(alpha, m_l, (w, h), borderValue=0.0), (0, 0), sigmaX=2.2)
+        a_r = cv2.GaussianBlur(cv2.warpAffine(alpha, m_r, (w, h), borderValue=0.0), (0, 0), sigmaX=2.2)
+        # Cyan left (B=255, G=245, R=0), Magenta right (B=255, G=0, R=255)
+        layer_bgr[:, :, 0] = np.clip((a_l + a_r) * 255.0, 0.0, 255.0)
+        layer_bgr[:, :, 1] = np.clip(a_l * 245.0, 0.0, 255.0)
+        layer_bgr[:, :, 2] = np.clip(a_r * 255.0, 0.0, 255.0)
+        layer_a = np.clip(np.maximum(a_l, a_r) * 0.85 * inten, 0.0, 1.0)
+
+    # Alpha-composite character over border effect layer (Porter-Duff OVER)
+    fg_bgr = padded[:, :, :3].astype(np.float32)
+    fg_a = alpha[:, :, None]
+    bg_a = layer_a[:, :, None]
+    out_a = np.clip(fg_a + bg_a * (1.0 - fg_a), 0.0, 1.0)
+    safe_a = np.maximum(out_a, 1e-5)
+    out_bgr = (fg_bgr * fg_a + layer_bgr * bg_a * (1.0 - fg_a)) / safe_a
+    out_bgra = np.zeros((h, w, 4), dtype=np.uint8)
+    out_bgra[:, :, :3] = np.clip(out_bgr, 0, 255).astype(np.uint8)
+    out_bgra[:, :, 3] = np.clip(out_a[:, :, 0] * 255.0, 0, 255).astype(np.uint8)
+    return out_bgra
 
 
 def build_character_bg_and_effect_layers(
@@ -889,6 +1132,225 @@ def build_character_bg_and_effect_layers(
     return bg_layer, effect_layer, glass_mask
 
 
+def _hash01_scene(seed: float) -> float:
+    x = math.sin(seed * 127.1 + 311.7) * 43758.5453123
+    return x - math.floor(x)
+
+
+def _draw_persona_scene_bg_effect_cv2(
+    frame: np.ndarray,
+    width: int,
+    height: int,
+    t_local: float,
+    ch_meta: dict,
+) -> np.ndarray:
+    """Desenha os efeitos animados de fundo atrás da persona (raios, dinheiro, partículas etc.)."""
+    effect = str(ch_meta.get("personaSceneEffect") or "none").strip().lower()
+    if not effect or effect == "none" or width <= 0 or height <= 0:
+        return frame
+
+    color_hex = str(ch_meta.get("personaSceneEffectColor") or "#22d3ee")
+    inten = max(0.2, min(1.0, float(ch_meta.get("personaSceneEffectIntensity") or 75) / 100.0))
+    spd = max(0.3, min(2.5, float(ch_meta.get("personaSceneEffectSpeed") or 1.0)))
+    op = max(0.1, min(1.0, float(ch_meta.get("personaSceneEffectOpacity") or 85) / 100.0))
+    t = max(0.0, float(t_local)) * spd
+    scale_ref = max(0.5, min(width, height) / 720.0)
+    bgr = _hex_to_bgr(color_hex, (238, 211, 34))
+
+    overlay = frame.copy()
+
+    if effect == "lightning":
+        bolt_slots = max(2, int(round(2 + inten * 4)))
+        step_win = 0.22
+        slot_tick = int(math.floor(t / step_win))
+        slot_frac = (t % step_win) / step_win
+        flash = max(0.0, 1.0 - slot_frac * 1.45)
+
+        if flash > 0.05:
+            tint = overlay.astype(np.float32)
+            tint_amt = min(0.26, 0.22 * flash * inten)
+            col_arr = np.array(bgr, dtype=np.float32)
+            overlay = np.clip(tint * (1.0 - tint_amt) + col_arr * tint_amt, 0, 255).astype(np.uint8)
+
+        for b in range(bolt_slots):
+            active_seed = slot_tick * 37 + b * 17
+            if _hash01_scene(active_seed + 0.3) > 0.42 + inten * 0.45:
+                continue
+            local_fade = max(0.15, 1.0 - slot_frac * (0.85 + _hash01_scene(active_seed + 1.1) * 0.5))
+            side_pick = _hash01_scene(active_seed + 2.2)
+            if side_pick < 0.35:
+                sx = width * (0.08 + _hash01_scene(active_seed + 3.1) * 0.24)
+            elif side_pick > 0.65:
+                sx = width * (0.68 + _hash01_scene(active_seed + 3.1) * 0.24)
+            else:
+                sx = width * (0.20 + _hash01_scene(active_seed + 3.1) * 0.60)
+            sy = _hash01_scene(active_seed + 4.4) * height * 0.14
+            ey = height * (0.55 + _hash01_scene(active_seed + 5.5) * 0.42)
+            segments = 9
+            pts = [(int(round(sx)), int(round(sy)))]
+            cx_p, cy_p = sx, sy
+            for s in range(1, segments + 1):
+                prog = s / float(segments)
+                jitter = (_hash01_scene(active_seed + s * 9.3) - 0.5) * width * 0.12
+                cx_p = max(width * 0.03, min(width * 0.97, cx_p + jitter))
+                cy_p = sy + (ey - sy) * prog
+                pts.append((int(round(cx_p)), int(round(cy_p))))
+
+            pts_np = np.array(pts, dtype=np.int32).reshape((-1, 1, 2))
+            outer_col = tuple(int(c * min(1.0, 0.75 * local_fade)) for c in bgr)
+            cv2.polylines(overlay, [pts_np], False, outer_col, max(4, int(round(9 * scale_ref))), cv2.LINE_AA)
+            core_val = int(255 * min(1.0, 0.95 * local_fade))
+            cv2.polylines(overlay, [pts_np], False, (core_val, core_val, core_val), max(2, int(round(3 * scale_ref))), cv2.LINE_AA)
+
+            for s in range(2, len(pts) - 2, 2):
+                if _hash01_scene(active_seed + s * 21.7) > 0.52:
+                    continue
+                bx, by = float(pts[s][0]), float(pts[s][1])
+                b_pts = [(int(round(bx)), int(round(by)))]
+                b_dir = 1.0 if _hash01_scene(active_seed + s * 3.7) > 0.5 else -1.0
+                for k in range(1, 4):
+                    bx += b_dir * (width * 0.04 + _hash01_scene(active_seed + s * 13 + k) * width * 0.05)
+                    by += height * (0.06 + _hash01_scene(active_seed + s * 19 + k) * 0.05)
+                    b_pts.append((int(round(bx)), int(round(by))))
+                b_np = np.array(b_pts, dtype=np.int32).reshape((-1, 1, 2))
+                cv2.polylines(overlay, [b_np], False, bgr, max(1, int(round(2.2 * scale_ref))), cv2.LINE_AA)
+
+    elif effect == "money":
+        count = max(10, int(round(14 + inten * 26)))
+        for i in range(count):
+            fall_spd = 0.22 + _hash01_scene(i + 1.1) * 0.24
+            y_prog = ((t * fall_spd + _hash01_scene(i + 2.3)) % 1.2) - 0.1
+            sway = math.sin(t * 2.1 + _hash01_scene(i + 3.7) * 6.28318) * (width * 0.035)
+            x = int(round(_hash01_scene(i + 4.9) * width + sway))
+            y = int(round(y_prog * height))
+            rot = t * (1.2 + _hash01_scene(i + 5.1) * 2.0) * (1.0 if _hash01_scene(i + 6.2) > 0.5 else -1.0) + _hash01_scene(i + 7.3) * 6.28318
+            flip = 0.38 + 0.62 * abs(math.cos(t * 2.4 + i))
+
+            if i % 4 == 0:
+                rad = max(5, int(round((11 + _hash01_scene(i + 8.1) * 8) * scale_ref)))
+                ry = max(3, int(round(rad * flip)))
+                ang_deg = math.degrees(rot)
+                cv2.ellipse(overlay, (x, y), (rad, ry), ang_deg, 0, 360, (21, 204, 250), -1, cv2.LINE_AA)
+                cv2.ellipse(overlay, (x, y), (rad, ry), ang_deg, 0, 360, (4, 138, 202), max(1, int(round(2 * scale_ref))), cv2.LINE_AA)
+                if ry >= 6:
+                    cv2.putText(overlay, "$", (x - int(rad * 0.35), y + int(ry * 0.4)), cv2.FONT_HERSHEY_SIMPLEX, max(0.35, rad / 24.0), (14, 77, 133), 2, cv2.LINE_AA)
+            else:
+                bw = (42 + _hash01_scene(i + 9.2) * 22) * scale_ref
+                bh = bw * 0.48 * flip
+                cos_r, sin_r = math.cos(rot), math.sin(rot)
+                hw, hh = bw * 0.5, bh * 0.5
+                corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
+                poly = np.array(
+                    [[int(round(x + px * cos_r - py * sin_r)), int(round(y + px * sin_r + py * cos_r))] for px, py in corners],
+                    dtype=np.int32,
+                )
+                cv2.fillPoly(overlay, [poly], bgr, cv2.LINE_AA)
+                cv2.polylines(overlay, [poly], True, (45, 83, 20), max(1, int(round(2 * scale_ref))), cv2.LINE_AA)
+                if bh >= 10:
+                    cv2.putText(overlay, "$", (x - int(4 * scale_ref), y + int(4 * scale_ref)), cv2.FONT_HERSHEY_SIMPLEX, max(0.35, (bh * 0.55) / 22.0), (245, 253, 236), max(1, int(round(1.5 * scale_ref))), cv2.LINE_AA)
+
+    elif effect == "fire_sparks":
+        count = max(18, int(round(25 + inten * 55)))
+        for i in range(count):
+            rise_spd = 0.18 + _hash01_scene(i + 1.4) * 0.35
+            life = (t * rise_spd + _hash01_scene(i + 2.7)) % 1.0
+            y = int(round(height * (1.04 - life * 1.12)))
+            drift = math.sin(t * (2.5 + _hash01_scene(i + 3.1) * 2.0) + i) * width * 0.03
+            x = int(round(_hash01_scene(i + 4.2) * width + drift))
+            r = max(1, int(round((1.8 + _hash01_scene(i + 5.3) * 3.8) * scale_ref * (1.0 - life * 0.5))))
+            col = (138, 240, 254) if i % 3 == 0 else bgr
+            cv2.circle(overlay, (x, y), r, col, -1, cv2.LINE_AA)
+
+    elif effect == "gold_particles":
+        count = max(16, int(round(20 + inten * 45)))
+        for i in range(count):
+            rise_spd = 0.08 + _hash01_scene(i + 1.9) * 0.14
+            life = (t * rise_spd + _hash01_scene(i + 2.4)) % 1.0
+            y = int(round(height * (1.05 - life * 1.1)))
+            x = int(round(_hash01_scene(i + 3.8) * width + math.cos(t * 1.3 + i) * width * 0.025))
+            twinkle = 0.45 + 0.55 * math.sin(t * (3.0 + _hash01_scene(i + 4.1) * 3.0) + i)
+            r = max(2, int(round((2.5 + _hash01_scene(i + 5.7) * 7.5) * scale_ref * max(0.35, twinkle))))
+            col = (255, 255, 255) if i % 4 == 0 else bgr
+            cv2.circle(overlay, (x, y), r, col, -1, cv2.LINE_AA)
+
+    elif effect == "matrix_code":
+        cols = max(14, int(round(16 + inten * 22)))
+        col_w = width / float(cols)
+        font_scale = max(0.45, 0.6 * scale_ref)
+        line_step = max(14, int(round(20 * scale_ref)))
+        glyphs = "01$%#79AKZX"
+        for c in range(cols):
+            drop_spd = 0.25 + _hash01_scene(c + 1.7) * 0.45
+            head_y = ((t * drop_spd + _hash01_scene(c + 2.9)) % 1.35) * height
+            trail_len = 8 + int(math.floor(_hash01_scene(c + 3.5) * 8))
+            x = int(round(c * col_w + col_w * 0.3))
+            for row in range(trail_len):
+                gy = int(round(head_y - row * line_step))
+                if gy < -line_step or gy > height + line_step:
+                    continue
+                g_idx = int(c * 7 + row * 13 + int(math.floor(t * 6))) % len(glyphs)
+                alpha_row = max(0.15, 1.0 - row / float(trail_len))
+                col = (255, 255, 255) if row == 0 else tuple(int(v * alpha_row) for v in bgr)
+                cv2.putText(overlay, glyphs[g_idx], (x, gy), cv2.FONT_HERSHEY_SIMPLEX, font_scale, col, max(1, int(round(1.5 * scale_ref))), cv2.LINE_AA)
+
+    elif effect == "speed_lines":
+        rays = max(20, int(round(24 + inten * 44)))
+        cx_s, cy_s = width * 0.5, height * 0.5
+        max_r = math.hypot(width, height) * 0.62
+        tick = int(math.floor(t * 14))
+        for i in range(rays):
+            angle = (i / float(rays)) * 6.2831853 + _hash01_scene(i + tick * 0.13) * 0.08
+            inner = max_r * (0.34 + _hash01_scene(i + tick * 0.27) * 0.26)
+            lw = max(1, int(round((1.5 + _hash01_scene(i + tick * 0.41) * 4.5) * scale_ref)))
+            p1 = (int(round(cx_s + math.cos(angle) * inner)), int(round(cy_s + math.sin(angle) * inner)))
+            p2 = (int(round(cx_s + math.cos(angle) * max_r)), int(round(cy_s + math.sin(angle) * max_r)))
+            cv2.line(overlay, p1, p2, bgr, lw, cv2.LINE_AA)
+
+    elif effect == "confetti":
+        palette = [
+            bgr,
+            (21, 204, 250),
+            (238, 211, 34),
+            (247, 85, 168),
+            (94, 197, 34),
+            (22, 115, 249),
+        ]
+        count = max(20, int(round(24 + inten * 46)))
+        for i in range(count):
+            fall_spd = 0.20 + _hash01_scene(i + 1.2) * 0.25
+            y_prog = ((t * fall_spd + _hash01_scene(i + 2.8)) % 1.15) - 0.08
+            x = _hash01_scene(i + 3.6) * width + math.sin(t * 2.8 + i) * width * 0.04
+            y = y_prog * height
+            rw = (8 + _hash01_scene(i + 4.4) * 9) * scale_ref
+            rh = (5 + _hash01_scene(i + 5.1) * 6) * scale_ref * (0.35 + 0.65 * abs(math.cos((t * 3.5 + i) * 1.3)))
+            spin = t * 3.5 + i
+            cos_r, sin_r = math.cos(spin), math.sin(spin)
+            hw, hh = rw * 0.5, rh * 0.5
+            corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
+            poly = np.array(
+                [[int(round(x + px * cos_r - py * sin_r)), int(round(y + px * sin_r + py * cos_r))] for px, py in corners],
+                dtype=np.int32,
+            )
+            cv2.fillPoly(overlay, [poly], palette[i % len(palette)], cv2.LINE_AA)
+
+    elif effect == "snow_bokeh":
+        count = max(18, int(round(22 + inten * 48)))
+        for i in range(count):
+            fall_spd = 0.08 + _hash01_scene(i + 1.5) * 0.14
+            y_prog = ((t * fall_spd + _hash01_scene(i + 2.1)) % 1.15) - 0.08
+            x = int(round(_hash01_scene(i + 3.4) * width + math.sin(t * 1.4 + i * 0.7) * width * 0.035))
+            y = int(round(y_prog * height))
+            is_bokeh = (i % 3 == 0)
+            r = max(2, int(round((10 + _hash01_scene(i + 4.8) * 18 if is_bokeh else 2.5 + _hash01_scene(i + 4.8) * 4.5) * scale_ref)))
+            if is_bokeh:
+                bk_col = tuple(int(v * 0.55) for v in bgr)
+                cv2.circle(overlay, (x, y), r, bk_col, -1, cv2.LINE_AA)
+            else:
+                cv2.circle(overlay, (x, y), r, bgr, -1, cv2.LINE_AA)
+
+    return cv2.addWeighted(overlay, op, frame, 1.0 - op, 0.0)
+
+
 def composite_characters_opencv(
     visual_video_path: str,
     char_out_path: str,
@@ -901,9 +1363,12 @@ def composite_characters_opencv(
     sub_filter: str | None = None,
     subtitle_items: list[dict] | None = None,
     subtitle_config: dict | None = None,
+    persona_subtitle_items: list[dict] | None = None,
+    persona_subtitle_config: dict | None = None,
 ):
     """Composita fundo + efeito + personagem animado em sub-pixel (+ legendas Pillow Canvas-idênticas em 1 único passe)."""
     char_img_cache = {}
+    char_bordered_cache = {}
     bg_effect_cache = {}
     windows = []
 
@@ -919,6 +1384,16 @@ def composite_characters_opencv(
                 c_img = np.concatenate([c_img, alpha_ch], axis=2)
             c_img = _resize_oversized_src(c_img, width, height)
             char_img_cache[c_path] = c_img
+
+        b_ef = str(ch_meta.get("personaBorderEffect") or "none").lower()
+        b_col = str(ch_meta.get("personaBorderColor") or "#6366f1")
+        b_wid = float(ch_meta.get("personaBorderWidth") or 4)
+        b_int = float(ch_meta.get("personaBorderIntensity") or 85)
+        b_key = (c_path, b_ef, b_col, b_wid, b_int)
+        if b_key not in char_bordered_cache:
+            char_bordered_cache[b_key] = _apply_persona_border_cv2(
+                char_img_cache[c_path], b_ef, b_col, b_wid, b_int
+            )
 
         bg_key = (
             ch_meta.get("backgroundType", "transparent"),
@@ -957,18 +1432,28 @@ def composite_characters_opencv(
 
         c_start = float(ch_meta.get("startTime", 0))
         c_end = c_start + float(ch_meta.get("duration", 10))
-        windows.append((c_start, c_end, char_img_cache[c_path], ch_meta, bg_effect_cache[bg_key]))
+        windows.append((c_start, c_end, char_bordered_cache[b_key], ch_meta, bg_effect_cache[bg_key]))
 
-    use_pil_subs = bool(HAS_PIL and subtitle_items)
+    use_pil_subs = bool(HAS_PIL and (subtitle_items or persona_subtitle_items))
     pil_sub_windows: list[tuple[float, float, str]] = []
     pil_sub_rendered: dict[int, dict | None] = {}
-    if use_pil_subs:
+    if HAS_PIL and subtitle_items:
         for item in subtitle_items:
             txt = str(item.get("text") or "").strip()
             s_t = float(item.get("start") or 0.0)
             e_t = max(s_t + 0.05, float(item.get("end") or (s_t + 1.0)))
             if txt:
                 pil_sub_windows.append((s_t, e_t, txt))
+
+    pil_persona_windows: list[tuple[float, float, str]] = []
+    pil_persona_rendered: dict[int, dict | None] = {}
+    if HAS_PIL and persona_subtitle_items:
+        for item in persona_subtitle_items:
+            txt = str(item.get("text") or "").strip()
+            s_t = float(item.get("start") or 0.0)
+            e_t = max(s_t + 0.05, float(item.get("end") or (s_t + 1.0)))
+            if txt:
+                pil_persona_windows.append((s_t, e_t, txt))
 
     cap = cv2.VideoCapture(visual_video_path)
     if not cap.isOpened():
@@ -1028,6 +1513,9 @@ def composite_characters_opencv(
                     if ef_inv_u16 is not None:
                         frame = ((frame.astype(np.uint16) * ef_inv_u16 + ef_premult_u16) >> 8).astype(np.uint8)
 
+                t_local = cur_t - c_start
+                frame = _draw_persona_scene_bg_effect_cv2(frame, width, height, t_local, ch_meta)
+
                 # 3. Personagem animado em sub-pixel (espela FinalizarVideo.tsx)
                 src_h, src_w = c_img.shape[:2]
                 c_scale = max(0.1, min(3.0, float(ch_meta.get("scale", 100)) / 100.0))
@@ -1048,10 +1536,24 @@ def composite_characters_opencv(
                 else:
                     cy = -height * 0.025
 
-                t_local = cur_t - c_start
                 dx, dy, d_scale, d_rot, d_opacity = compute_character_anim(
                     ch_meta.get("animation", "none"), t_local, width, height
                 )
+                ee_dx, ee_dy, ee_scale, ee_opacity = _compute_entry_exit_cv2(
+                    ch_meta.get("entryEffect", "none"),
+                    ch_meta.get("exitEffect", "none"),
+                    float(ch_meta.get("entryExitDurationSecs", 0.45) or 0.45),
+                    t_local,
+                    max(0.05, c_end - c_start),
+                    width,
+                    height,
+                )
+                dx += ee_dx
+                dy += ee_dy
+                d_scale *= ee_scale
+                d_opacity *= ee_opacity
+                if str(ch_meta.get("personaBorderEffect") or "").lower() == "pulse_aura":
+                    d_opacity = min(1.0, max(0.0, d_opacity))
 
                 ct = ch_meta.get("customTransform") or {}
                 ct_x = float(ct.get("x", 0.0) or 0.0) * scale_ratio
@@ -1115,7 +1617,7 @@ def composite_characters_opencv(
                     blended = ((roi_u32 * inv_alpha_u32 + char_u32 * alpha_u32) * 257 + 32768) >> 16
                     frame[by0:by1, bx0:bx1] = np.clip(blended, 0, 255).astype(np.uint8)
 
-            if use_pil_subs and pil_sub_windows:
+            if use_pil_subs and pil_sub_windows and not (active_win is not None and bool(persona_subtitle_config)):
                 for s_idx, (ss_t, se_t, s_txt) in enumerate(pil_sub_windows):
                     if ss_t <= cur_t < se_t:
                         if s_idx not in pil_sub_rendered:
@@ -1125,6 +1627,18 @@ def composite_characters_opencv(
                         ov = pil_sub_rendered[s_idx]
                         if ov is not None:
                             _stamp_pil_subtitle(frame, ov, cur_t, ss_t, se_t)
+                        break
+
+            if use_pil_subs and pil_persona_windows:
+                for p_idx, (ps_t, pe_t, p_txt) in enumerate(pil_persona_windows):
+                    if ps_t <= cur_t < pe_t:
+                        if p_idx not in pil_persona_rendered:
+                            pil_persona_rendered[p_idx] = _render_pil_subtitle_overlay(
+                                p_txt, persona_subtitle_config or {}, width, height
+                            )
+                        pov = pil_persona_rendered[p_idx]
+                        if pov is not None:
+                            _stamp_pil_subtitle(frame, pov, cur_t, ps_t, pe_t)
                         break
 
             try:
@@ -1672,11 +2186,19 @@ def _render_pil_subtitle_overlay(
     style = str((sub_config or {}).get("style") or "classic")
     sub_color = str((sub_config or {}).get("color") or "")
     sub_scale = float((sub_config or {}).get("scale") or 1.0)
+    pos_x_pct = (sub_config or {}).get("posXPct")
+    pos_y_pct = (sub_config or {}).get("posYPct")
 
     ref_side = min(width, height)
-    x = width / 2.0
-    margin = height * 0.07
-    y = height - margin
+    if pos_x_pct is not None:
+        x = max(width * 0.1, min(width * 0.9, width * (float(pos_x_pct) / 100.0)))
+    else:
+        x = width / 2.0
+    if pos_y_pct is not None:
+        y = max(height * 0.15, min(height * 0.96, height * (float(pos_y_pct) / 100.0)))
+    else:
+        margin = height * 0.07
+        y = height - margin
 
     canvas_img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(canvas_img)
@@ -2140,56 +2662,80 @@ def _render_clip_worker(task_args: tuple) -> tuple[int, str]:
     tr_dur = float(clip.get("transitionDuration") or 0.5)
     has_tr_in = (idx > 0 or authentic_intro_secs > 0.05) and tr_name not in ("", "none") and tr_dur > 0.05
 
-    if HAS_OPENCV and (clip.get("type") != "video" or needs_motion or has_tr_in or use_pil_here):
-        prev_end_frame = (
-            get_prev_clip_end_frame(idx, clips, clip_paths, width, height, authentic_intro_secs)
-            if has_tr_in
-            else None
-        )
-        render_clip_with_opencv(
-            idx,
-            clip,
-            src_path,
-            seg_out,
-            width,
-            height,
-            fps,
-            dur,
-            vf_post_parts,
-            v_enc_args,
-            prev_end_frame=prev_end_frame,
-            tr_name=tr_name if has_tr_in else "none",
-            tr_dur=tr_dur if has_tr_in else 0.0,
-            pil_subs=pil_clip_subs if use_pil_here else None,
-            sub_config=sub_config,
-            clip_timeline_start=clip_timeline_start,
-            work_dir=work_dir,
-        )
-        return idx, seg_out
+    try:
+        if HAS_OPENCV and (clip.get("type") != "video" or needs_motion or has_tr_in or use_pil_here):
+            prev_end_frame = (
+                get_prev_clip_end_frame(idx, clips, clip_paths, width, height, authentic_intro_secs)
+                if has_tr_in
+                else None
+            )
+            render_clip_with_opencv(
+                idx,
+                clip,
+                src_path,
+                seg_out,
+                width,
+                height,
+                fps,
+                dur,
+                vf_post_parts,
+                v_enc_args,
+                prev_end_frame=prev_end_frame,
+                tr_name=tr_name if has_tr_in else "none",
+                tr_dur=tr_dur if has_tr_in else 0.0,
+                pil_subs=pil_clip_subs if use_pil_here else None,
+                sub_config=sub_config,
+                clip_timeline_start=clip_timeline_start,
+                work_dir=work_dir,
+            )
+        else:
+            vf_parts = []
+            if clip.get("type") == "video":
+                speed = float(clip.get("playbackSpeed", 1.0) or 1.0)
+                if abs(speed - 1.0) > 0.05:
+                    vf_parts.append(f"setpts={1.0/speed:.4f}*PTS")
+                vf_parts.append(f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1,fps={fps}")
+                input_args = ["-stream_loop", "-1", "-i", src_path, "-t", f"{dur:.3f}"]
+            else:
+                kb = build_ken_burns_filter(movement, dur, fps, width, height)
+                vf_parts.append(kb)
+                input_args = ["-loop", "1", "-i", src_path, "-t", f"{dur:.3f}"]
 
-    vf_parts = []
-    if clip.get("type") == "video":
-        speed = float(clip.get("playbackSpeed", 1.0) or 1.0)
-        if abs(speed - 1.0) > 0.05:
-            vf_parts.append(f"setpts={1.0/speed:.4f}*PTS")
-        vf_parts.append(f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1,fps={fps}")
-        input_args = ["-stream_loop", "-1", "-i", src_path, "-t", f"{dur:.3f}"]
-    else:
-        kb = build_ken_burns_filter(movement, dur, fps, width, height)
-        vf_parts.append(kb)
-        input_args = ["-loop", "1", "-i", src_path, "-t", f"{dur:.3f}"]
+            vf_parts.extend(vf_post_parts)
+            vf_str = ",".join([p for p in vf_parts if p])
 
-    vf_parts.extend(vf_post_parts)
-    vf_str = ",".join([p for p in vf_parts if p])
+            run_cmd([
+                "ffmpeg", "-y", "-loglevel", "error",
+                *input_args,
+                "-vf", vf_str,
+                *v_enc_args,
+                "-an",
+                seg_out
+            ], f"Renderizar clipe {idx+1}/{len(clips)}")
+    except Exception as seg_err:
+        print(f"[RunPod Warning] Erro no render principal do clipe {idx+1} ({seg_err}); tentando fallback seguro...")
 
-    run_cmd([
-        "ffmpeg", "-y", "-loglevel", "error",
-        *input_args,
-        "-vf", vf_str,
-        *v_enc_args,
-        "-an",
-        seg_out
-    ], f"Renderizar clipe {idx+1}/{len(clips)}")
+    if not seg_has_valid_video_stream(seg_out):
+        # Fallback 1: tentar FFmpeg direto com escala/crop simples
+        try:
+            fb_vf = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1,fps={fps}"
+            if vf_post_parts:
+                fb_vf = fb_vf + "," + ",".join(vf_post_parts)
+            fb_inputs = ["-stream_loop", "-1", "-i", src_path, "-t", f"{dur:.3f}"] if clip.get("type") == "video" else ["-loop", "1", "-framerate", str(fps), "-i", src_path, "-t", f"{dur:.3f}"]
+            run_cmd([
+                "ffmpeg", "-y", "-loglevel", "error",
+                *fb_inputs,
+                "-vf", fb_vf,
+                *v_enc_args,
+                "-an",
+                seg_out,
+            ], f"Fallback FFmpeg clipe {idx+1}")
+        except Exception as fb_err:
+            print(f"[RunPod Warning] Fallback FFmpeg clipe {idx+1} falhou ({fb_err}); usando quadro neutro.")
+
+    if not seg_has_valid_video_stream(seg_out):
+        render_black_fallback_segment(seg_out, width, height, fps, dur, v_enc_args, idx)
+
     return idx, seg_out
 
 
@@ -2227,6 +2773,8 @@ def handler(job):
         subtitles_srt = inp.get("subtitlesSrt", "")
         subtitle_items = inp.get("subtitleItems") or []
         subtitle_config = inp.get("subtitleConfig") or {}
+        persona_subtitle_items = inp.get("personaSubtitleItems") or []
+        persona_subtitle_config = inp.get("personaSubtitleConfig") or {}
         callback_upload_url = inp.get("callbackUploadUrl", "")
         authentic_intro_secs = float(inp.get("authenticIntroSecs", 0))
 
@@ -2247,7 +2795,7 @@ def handler(job):
             crf_val = "18" if preset_mode == "high" else ("26" if preset_mode == "fast" else "21")
             v_enc_args = ["-c:v", "libx264", "-preset", preset_flag, "-crf", crf_val, "-pix_fmt", "yuv420p"]
 
-        use_pil_subs = bool(HAS_PIL and HAS_OPENCV and subtitle_items)
+        use_pil_subs = bool(HAS_PIL and HAS_OPENCV and (subtitle_items or persona_subtitle_items))
         print(f"[RunPod] Encoder selecionado: {vcodec} ({preset_mode}) | {width}x{height} @ {fps}fps | {len(clips)} clipes | {len(audio_tracks)} áudios | Legendas Canvas(PIL): {use_pil_subs} | CPUs: {os.cpu_count()}")
         _report_progress(job, 55, f"Baixando {len(clips)} mídias e {len(audio_tracks)} áudios...")
 
@@ -2313,7 +2861,7 @@ def handler(job):
 
         has_char_overlays = bool(character_overlays)
         has_any_subs = bool(use_pil_subs or sub_filter)
-        burn_subs_in_clips = bool(has_any_subs and not has_char_overlays)
+        burn_subs_in_clips = bool(has_any_subs and not has_char_overlays and not persona_subtitle_items)
 
         def _get_overlapping_pil_subs(s_win: float, e_win: float) -> list[dict]:
             if not use_pil_subs:
@@ -2367,6 +2915,21 @@ def handler(job):
                 intro_cmd.extend([*v_enc_args, "-an", black_seg])
                 run_cmd(intro_cmd, "Gerar tela preta inicial")
             segment_files.append(black_seg)
+
+        if not clips:
+            max_char_end = max(
+                [float(ch.get("startTime", 0)) + float(ch.get("duration", 0)) for ch in (character_overlays or [])]
+                or [0.0]
+            )
+            base_dur = max(0.0, max(total_duration, max_char_end) - intro_dur)
+            if base_dur > 0.05 or (intro_dur <= 0.05 and max(total_duration, max_char_end) > 0):
+                clips = [{
+                    "type": "image",
+                    "url": "",
+                    "isBlackScreen": True,
+                    "startTime": intro_dur,
+                    "duration": max(0.5, base_dur),
+                }]
 
         clip_tasks = []
         t_cursor = intro_dur
@@ -2436,23 +2999,36 @@ def handler(job):
         for idx in range(len(clips)):
             segment_files.append(rendered_by_idx[idx])
 
-        if not segment_files:
-            return {"error": "Nenhum segmento de vídeo pôde ser gerado."}
+        valid_segments = [seg for seg in segment_files if seg_has_valid_video_stream(seg)]
+        if not valid_segments:
+            return {"error": "Nenhum segmento de vídeo válido pôde ser gerado."}
 
-        # 3. Concatenar segmentos visuais (concat -c copy instantâneo)
+        # 3. Concatenar segmentos visuais (concat -c copy instantâneo, com fallback reencode)
         _report_progress(job, 90, "Unindo segmentos do vídeo...")
         visual_video_path = os.path.join(work_dir, "visual_concat.mp4")
         concat_list_path = os.path.join(work_dir, "concat.txt")
         with open(concat_list_path, "w", encoding="utf-8") as f:
-            for seg in segment_files:
+            for seg in valid_segments:
                 f.write(f"file '{seg}'\n")
 
-        run_cmd([
-            "ffmpeg", "-y", "-loglevel", "error",
-            "-f", "concat", "-safe", "0", "-i", concat_list_path,
-            "-c", "copy",
-            visual_video_path
-        ], "Concatenar segmentos visuais")
+        try:
+            run_cmd([
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", concat_list_path,
+                "-c", "copy",
+                visual_video_path
+            ], "Concatenar segmentos visuais")
+            if not seg_has_valid_video_stream(visual_video_path):
+                raise RuntimeError("Arquivo concatenado sem stream de vídeo.")
+        except Exception as concat_err:
+            print(f"[RunPod Warning] Concatenação copy falhou ({concat_err}); tentando re-encode de segurança...")
+            run_cmd([
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", concat_list_path,
+                *v_enc_args,
+                "-an",
+                visual_video_path
+            ], "Concatenar segmentos visuais (reencode)")
 
         # 3b. Aplicar overlays de personagem (e legendas Pillow Canvas-idênticas no mesmo passe se houver personagens)
         subs_already_burned = burn_subs_in_clips
@@ -2512,6 +3088,8 @@ def handler(job):
                         sub_filter=sub_filter,
                         subtitle_items=subtitle_items,
                         subtitle_config=subtitle_config,
+                        persona_subtitle_items=persona_subtitle_items,
+                        persona_subtitle_config=persona_subtitle_config,
                     )
                     if has_any_subs:
                         subs_already_burned = True
@@ -2580,6 +3158,8 @@ def handler(job):
                     sub_filter=None,
                     subtitle_items=subtitle_items,
                     subtitle_config=subtitle_config,
+                    persona_subtitle_items=persona_subtitle_items,
+                    persona_subtitle_config=persona_subtitle_config,
                 )
             elif sub_filter:
                 run_cmd([
@@ -2595,7 +3175,20 @@ def handler(job):
 
         # 5. Mixar todas as trilhas de áudio (narrações + música de fundo) e unir ao vídeo final
         final_output_path = os.path.join(work_dir, f"final_runpod_{job_id}.mp4")
-        valid_audios = [(idx, audio_paths[idx], audio_tracks[idx]) for idx in sorted(audio_paths.keys())]
+        raw_audios = [(idx, audio_paths[idx], audio_tracks[idx]) for idx in sorted(audio_paths.keys())]
+        valid_audios = []
+        for idx, a_path, a_meta in raw_audios:
+            if float(a_meta.get("volume", 1.0)) <= 0:
+                print(f"[RunPod] Pulando trilha de áudio #{idx} (volume 0).")
+                continue
+            if not file_has_audio_stream(a_path):
+                print(f"[RunPod Warning] Ignorando trilha de áudio #{idx} sem stream de áudio (vídeo mudo): {a_path}")
+                continue
+            valid_audios.append((idx, a_path, a_meta))
+
+        if bgm_path and not file_has_audio_stream(bgm_path):
+            print(f"[RunPod Warning] Ignorando música de fundo sem stream de áudio: {bgm_path}")
+            bgm_path = None
 
         if valid_audios or bgm_path:
             cmd = ["ffmpeg", "-y", "-i", subtitled_video_path]
