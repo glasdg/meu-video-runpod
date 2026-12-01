@@ -1351,6 +1351,105 @@ def _draw_persona_scene_bg_effect_cv2(
     return cv2.addWeighted(overlay, op, frame, 1.0 - op, 0.0)
 
 
+def _extract_voice_envelope_20hz(
+    audio_tracks: list[dict] | None,
+    audio_paths: dict | None,
+    total_duration_secs: float,
+    env_hz: int = 20,
+) -> np.ndarray | None:
+    """Extrai envelope RMS de voz a 20 Hz dos áudios de narração para animação reativa à voz."""
+    if not audio_tracks or not audio_paths:
+        return None
+    total_dur = max(1.0, float(total_duration_secs or 1.0))
+    num_bins = max(20, int(math.ceil(total_dur * env_hz)) + 2)
+    env = np.zeros(num_bins, dtype=np.float32)
+    pcm_sr = 2000
+    samples_per_bin = max(1, pcm_sr // env_hz)
+
+    has_any = False
+    for idx, aud in enumerate(audio_tracks):
+        if aud.get("isPersonaSfx"):
+            continue
+        p = audio_paths.get(idx)
+        if not p or not os.path.exists(p):
+            continue
+        try:
+            proc = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", p, "-ac", "1", "-ar", str(pcm_sr), "-f", "s16le", "pipe:1"],
+                capture_output=True,
+                timeout=45,
+            )
+            if proc.returncode != 0 or not proc.stdout:
+                continue
+            pcm = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+            if pcm.size == 0:
+                continue
+            n_src_bins = pcm.size // samples_per_bin
+            if n_src_bins <= 0:
+                continue
+            trimmed = pcm[: n_src_bins * samples_per_bin].reshape(n_src_bins, samples_per_bin)
+            rms = np.sqrt(np.mean(trimmed * trimmed, axis=1))
+            peak = float(np.max(rms)) if rms.size > 0 else 0.0
+            norm_div = max(0.06, peak * 0.85)
+            norm_rms = np.clip(rms / norm_div, 0.0, 1.0)
+            bin_offset = int(round(float(aud.get("startTime", 0.0) or 0.0) * env_hz))
+            for b_i in range(n_src_bins):
+                dst_i = bin_offset + b_i
+                if 0 <= dst_i < num_bins and norm_rms[b_i] > env[dst_i]:
+                    env[dst_i] = float(norm_rms[b_i])
+            has_any = True
+        except Exception as env_err:
+            print(f"[RunPod Warning] Falha ao extrair envelope de voz #{idx}: {env_err}")
+
+    if not has_any:
+        return None
+
+    smoothed = 0.0
+    for i in range(num_bins):
+        target = float(env[i])
+        smoothed = smoothed * 0.3 + target * 0.7 if target > smoothed else smoothed * 0.65 + target * 0.35
+        env[i] = smoothed
+    return env
+
+
+def _compute_voice_reactive_cv2(
+    level: float,
+    time_sec: float,
+    mode: str,
+    intensity: float,
+    canvas_h: int,
+) -> tuple[float, float, float, float]:
+    clamped = max(0.0, min(1.0, float(level)))
+    if clamped <= 0.035:
+        return 0.0, 0.0, 1.0, 0.0
+
+    strength = max(0.2, min(1.5, float(intensity or 75.0) / 100.0))
+    e = min(1.0, ((clamped - 0.035) / 0.965) * 1.15)
+    res_scale = float(canvas_h) / 720.0
+    m = str(mode or "bounce").lower()
+
+    if m == "pulse":
+        syllable = 0.65 + 0.35 * math.sin(time_sec * 22.0)
+        scale_boost = 1.0 + e * syllable * 0.085 * strength
+        dy = -e * syllable * 5.0 * res_scale * strength
+        return 0.0, dy, scale_boost, 0.0
+
+    if m == "sway":
+        wave = math.sin(time_sec * 9.5)
+        rot_deg = wave * e * 3.4 * strength
+        dx = wave * e * 9.0 * res_scale * strength
+        dy = -abs(math.cos(time_sec * 9.5)) * e * 7.0 * res_scale * strength
+        scale_boost = 1.0 + e * 0.03 * strength
+        return dx, dy, scale_boost, rot_deg
+
+    # bounce (default)
+    hop = abs(math.sin(time_sec * 16.0))
+    dy = -(e * (0.45 + 0.55 * hop)) * 18.0 * res_scale * strength
+    scale_boost = 1.0 + e * hop * 0.045 * strength
+    rot_deg = math.sin(time_sec * 8.0) * e * 1.4 * strength
+    return 0.0, dy, scale_boost, rot_deg
+
+
 def composite_characters_opencv(
     visual_video_path: str,
     char_out_path: str,
@@ -1365,6 +1464,8 @@ def composite_characters_opencv(
     subtitle_config: dict | None = None,
     persona_subtitle_items: list[dict] | None = None,
     persona_subtitle_config: dict | None = None,
+    audio_tracks: list[dict] | None = None,
+    audio_paths: dict | None = None,
 ):
     """Composita fundo + efeito + personagem animado em sub-pixel (+ legendas Pillow Canvas-idênticas em 1 único passe)."""
     char_img_cache = {}
@@ -1372,28 +1473,48 @@ def composite_characters_opencv(
     bg_effect_cache = {}
     windows = []
 
+    needs_voice_env = any(bool(ch_meta.get("voiceReactiveEnabled")) for _, _, ch_meta in valid_chars)
+    max_char_end = max(
+        (float(ch_meta.get("startTime", 0)) + float(ch_meta.get("duration", 10)) for _, _, ch_meta in valid_chars),
+        default=1.0,
+    )
+    voice_env = _extract_voice_envelope_20hz(audio_tracks, audio_paths, max_char_end, env_hz=20) if needs_voice_env else None
+
     for c_idx, c_path, ch_meta in valid_chars:
-        if c_path not in char_img_cache:
-            c_img = cv2.imread(c_path, cv2.IMREAD_UNCHANGED)
-            if c_img is None:
-                continue
-            if c_img.ndim == 2:
-                c_img = cv2.cvtColor(c_img, cv2.COLOR_GRAY2BGRA)
-            elif c_img.shape[2] == 3:
-                alpha_ch = np.full((c_img.shape[0], c_img.shape[1], 1), 255, dtype=np.uint8)
-                c_img = np.concatenate([c_img, alpha_ch], axis=2)
-            c_img = _resize_oversized_src(c_img, width, height)
-            char_img_cache[c_path] = c_img
+        pose_paths = ch_meta.get("posePaths")
+        if not pose_paths or not isinstance(pose_paths, list):
+            pose_paths = [c_path]
 
         b_ef = str(ch_meta.get("personaBorderEffect") or "none").lower()
         b_col = str(ch_meta.get("personaBorderColor") or "#6366f1")
         b_wid = float(ch_meta.get("personaBorderWidth") or 4)
         b_int = float(ch_meta.get("personaBorderIntensity") or 85)
-        b_key = (c_path, b_ef, b_col, b_wid, b_int)
-        if b_key not in char_bordered_cache:
-            char_bordered_cache[b_key] = _apply_persona_border_cv2(
-                char_img_cache[c_path], b_ef, b_col, b_wid, b_int
-            )
+
+        pose_bordered_imgs = []
+        for p_path in pose_paths:
+            if not p_path:
+                continue
+            if p_path not in char_img_cache:
+                p_img = cv2.imread(p_path, cv2.IMREAD_UNCHANGED)
+                if p_img is None:
+                    continue
+                if p_img.ndim == 2:
+                    p_img = cv2.cvtColor(p_img, cv2.COLOR_GRAY2BGRA)
+                elif p_img.shape[2] == 3:
+                    alpha_ch = np.full((p_img.shape[0], p_img.shape[1], 1), 255, dtype=np.uint8)
+                    p_img = np.concatenate([p_img, alpha_ch], axis=2)
+                p_img = _resize_oversized_src(p_img, width, height)
+                char_img_cache[p_path] = p_img
+
+            p_key = (p_path, b_ef, b_col, b_wid, b_int)
+            if p_key not in char_bordered_cache:
+                char_bordered_cache[p_key] = _apply_persona_border_cv2(
+                    char_img_cache[p_path], b_ef, b_col, b_wid, b_int
+                )
+            pose_bordered_imgs.append(char_bordered_cache[p_key])
+
+        if not pose_bordered_imgs:
+            continue
 
         bg_key = (
             ch_meta.get("backgroundType", "transparent"),
@@ -1432,7 +1553,7 @@ def composite_characters_opencv(
 
         c_start = float(ch_meta.get("startTime", 0))
         c_end = c_start + float(ch_meta.get("duration", 10))
-        windows.append((c_start, c_end, char_bordered_cache[b_key], ch_meta, bg_effect_cache[bg_key]))
+        windows.append((c_start, c_end, pose_bordered_imgs, ch_meta, bg_effect_cache[bg_key]))
 
     use_pil_subs = bool(HAS_PIL and (subtitle_items or persona_subtitle_items))
     pil_sub_windows: list[tuple[float, float, str]] = []
@@ -1497,7 +1618,7 @@ def composite_characters_opencv(
                     break
 
             if active_win is not None:
-                c_start, c_end, c_img, ch_meta, (bg_layer, static_bg_bgr, ef_inv_u16, ef_premult_u16, glass_u16, glass_inv_u16) = active_win
+                c_start, c_end, pose_imgs, ch_meta, (bg_layer, static_bg_bgr, ef_inv_u16, ef_premult_u16, glass_u16, glass_inv_u16) = active_win
 
                 # 1. Fundo + Efeito otimizados (zero alocação float32 por frame)
                 if static_bg_bgr is not None:
@@ -1516,7 +1637,18 @@ def composite_characters_opencv(
                 t_local = cur_t - c_start
                 frame = _draw_persona_scene_bg_effect_cv2(frame, width, height, t_local, ch_meta)
 
-                # 3. Personagem animado em sub-pixel (espela FinalizarVideo.tsx)
+                # 3. Personagem animado em sub-pixel (espela FinalizarVideo.tsx + multi-posturas)
+                if len(pose_imgs) > 1:
+                    pose_switch = float(ch_meta.get("poseSwitchSecs") if ch_meta.get("poseSwitchSecs") is not None else 3.0)
+                    slot_app_idx = int(ch_meta.get("slotAppearanceIndex") or 0)
+                    if pose_switch <= 0.0:
+                        c_img = pose_imgs[slot_app_idx % len(pose_imgs)]
+                    else:
+                        p_idx = int(math.floor(max(0.0, t_local) / max(0.25, pose_switch))) % len(pose_imgs)
+                        c_img = pose_imgs[p_idx]
+                else:
+                    c_img = pose_imgs[0]
+
                 src_h, src_w = c_img.shape[:2]
                 c_scale = max(0.1, min(3.0, float(ch_meta.get("scale", 100)) / 100.0))
                 render_h = char_max_h * c_scale
@@ -1552,6 +1684,29 @@ def composite_characters_opencv(
                 dy += ee_dy
                 d_scale *= ee_scale
                 d_opacity *= ee_opacity
+
+                if ch_meta.get("voiceReactiveEnabled") and voice_env is not None and len(voice_env) > 0:
+                    exact_idx = cur_t * 20.0
+                    i0 = int(math.floor(exact_idx))
+                    if 0 <= i0 < len(voice_env) - 1:
+                        frac = exact_idx - i0
+                        v_lvl = float(voice_env[i0]) + (float(voice_env[i0 + 1]) - float(voice_env[i0])) * frac
+                    elif i0 >= len(voice_env) - 1:
+                        v_lvl = float(voice_env[-1])
+                    else:
+                        v_lvl = 0.0
+                    vr_dx, vr_dy, vr_scale, vr_rot = _compute_voice_reactive_cv2(
+                        v_lvl,
+                        cur_t,
+                        str(ch_meta.get("voiceReactiveMode") or "bounce"),
+                        float(ch_meta.get("voiceReactiveIntensity") or 75.0),
+                        height,
+                    )
+                    dx += vr_dx
+                    dy += vr_dy
+                    d_scale *= vr_scale
+                    d_rot += vr_rot
+
                 if str(ch_meta.get("personaBorderEffect") or "").lower() == "pulse_aura":
                     d_opacity = min(1.0, max(0.0, d_opacity))
 
@@ -3048,6 +3203,11 @@ def handler(job):
                             dest = os.path.join(media_dir, f"char_u_{len(url_to_local)}.png")
                             url_to_local[c_url] = dest
                             cfuts[pool.submit(download_file, c_url, dest)] = ("char", c_idx, c_url, dest)
+                    for p_url in (ch.get("poseUrls") or []):
+                        if p_url and p_url not in url_to_local:
+                            p_dest = os.path.join(media_dir, f"char_u_{len(url_to_local)}.png")
+                            url_to_local[p_url] = p_dest
+                            cfuts[pool.submit(download_file, p_url, p_dest)] = ("pose", c_idx, p_url, p_dest)
                     bg_url = ch.get("backgroundImageUrl", "")
                     if bg_url and bg_url not in bg_img_cache:
                         bg_dest = os.path.join(media_dir, f"char_bg_{len(bg_img_cache)}.png")
@@ -3071,6 +3231,14 @@ def handler(job):
                 c_url = ch.get("url", "")
                 if c_idx not in char_files and c_url in url_to_local and os.path.exists(url_to_local[c_url]):
                     char_files[c_idx] = url_to_local[c_url]
+                p_paths = []
+                for p_url in (ch.get("poseUrls") or []):
+                    lp = url_to_local.get(p_url)
+                    if lp and os.path.exists(lp):
+                        p_paths.append(lp)
+                if not p_paths and c_idx in char_files:
+                    p_paths = [char_files[c_idx]]
+                ch["posePaths"] = p_paths
 
             valid_chars = [(i, char_files[i], character_overlays[i]) for i in sorted(char_files.keys())]
             if valid_chars:
@@ -3090,6 +3258,8 @@ def handler(job):
                         subtitle_config=subtitle_config,
                         persona_subtitle_items=persona_subtitle_items,
                         persona_subtitle_config=persona_subtitle_config,
+                        audio_tracks=audio_tracks,
+                        audio_paths=audio_paths,
                     )
                     if has_any_subs:
                         subs_already_burned = True
@@ -3200,10 +3370,17 @@ def handler(job):
                 cmd.extend(["-i", a_path])
                 delay_ms = max(0, int(round(float(a_meta.get("startTime", 0)) * 1000)))
                 vol = float(a_meta.get("volume", 1.0))
+                clip_dur = float(a_meta.get("duration") or 0)
+                is_video_aud = bool(a_meta.get("sourceIsVideo") or a_meta.get("trimToDuration"))
                 lbl = f"aud{input_cursor}"
-                filter_complex_parts.append(
-                    f"[{input_cursor}:a]adelay={delay_ms}|{delay_ms},volume={vol:.2f},aformat=sample_rates=44100:channel_layouts=stereo[{lbl}]"
-                )
+                chain_parts = []
+                if is_video_aud and clip_dur > 0:
+                    fade_part = f",afade=t=out:st={max(0.0, clip_dur - 0.015):.3f}:d=0.015" if clip_dur > 0.05 else ""
+                    chain_parts.append(f"atrim=0:{clip_dur:.3f},asetpts=PTS-STARTPTS{fade_part}")
+                chain_parts.append(f"adelay={delay_ms}|{delay_ms}")
+                chain_parts.append(f"volume={vol:.2f}")
+                chain_parts.append("aformat=sample_rates=44100:channel_layouts=stereo")
+                filter_complex_parts.append(f"[{input_cursor}:a]{','.join(chain_parts)}[{lbl}]")
                 mix_labels.append(f"[{lbl}]")
                 input_cursor += 1
 
